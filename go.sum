@@ -39,8 +39,8 @@ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs
 github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
 github.com/htcondor/cedar v0.7.25 h1:WAKOPRMixKYehSE73GLzu8ArsaJ/3c/DsiHiQ2zJrqs=
 github.com/htcondor/cedar v0.7.25/go.mod h1:OUzqzi4ZRLpN0MYEYAcoWwzns1DcuazM4PnZL0zLAGk=
-github.com/htcondor/golang-htcondor v0.35.1-0.20261213192956-c3daf4c41c93 h1:BL8r8cEVzLO3qyxxnkBMF4sigk0LVj7RziT2fHtr0jk=
-github.com/htcondor/golang-htcondor v0.35.1-0.20261213192956-c3daf4c41c93/go.mod h1:MRPqy+Aw43aQj/eQw0eWMMCGKc13S5gCOwtJoFE/s6Y=
+github.com/htcondor/golang-htcondor v0.35.1 h1:0B0IDQB2qR9WqKwqiQo5bESELrwlYtzSnkh8TBK499I=
+github.com/htcondor/golang-htcondor v0.35.1/go.mod h1:MRPqy+Aw43aQj/eQw0eWMMCGKc13S5gCOwtJoFE/s6Y=
 github.com/jcmturner/aescts/v2 v2.0.0 h1:9YKLH6ey7H4eDBXW8khjYslgyqG2xZikXP0EQFKrle8=
 github.com/jcmturner/aescts/v2 v2.0.0/go.mod h1:AiaICIRyfYg35RUkr8yESTqvSy7csK90qZ5xfvvsoNs=
 github.com/jcmturner/dnsutils/v2 v2.0.0 h1:lltnkeZGL0wILNvrNiVCR6Ro5PGU/SeBvVO/8c/iPbo=
