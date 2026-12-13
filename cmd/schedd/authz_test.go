@@ -98,7 +98,7 @@ func startAuthzSchedd(t *testing.T, knobs map[string]string) *authzSchedd {
 	if err != nil {
 		t.Fatal(err)
 	}
-	as.version = detectCondorVersion()
+	as.version = detectCondorVersion(condorLauncher(cfg, as.log))
 	sec.RemoteVersion = as.version
 	as.cache = security.NewSessionCache()
 	sec.SessionCache = as.cache

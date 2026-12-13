@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -87,6 +86,10 @@ func run() error {
 	// Route cedar's security/server slog output into ScheddLog.
 	slog.SetDefault(d.Slog())
 
+	// The version string the schedd presents to peers, read once from
+	// condor_version. The command runs as the condor account.
+	condorVersion := detectCondorVersion(condorLauncher(cfg, log))
+
 	// Command-socket listener: the shared-port endpoint inherited from
 	// condor_master if present, otherwise a plain TCP bind. Under USE_SHARED_PORT
 	// (required) the fallback is not used in practice. Resolved before the
@@ -112,7 +115,7 @@ func run() error {
 	// the legacy FileTransfer protocol (no go-ahead handshake, no xfer_info ad,
 	// no transfer acks) that the spool handlers do not speak.
 	if sec.RemoteVersion == "" {
-		sec.RemoteVersion = detectCondorVersion()
+		sec.RemoteVersion = condorVersion
 	}
 
 	// Share one session cache between the command server and the match table so
@@ -162,7 +165,7 @@ func run() error {
 
 	// Publish our command address so tools (condor_status, condor_q) and the
 	// collector can find us, exactly like the C++ schedd's SCHEDD_ADDRESS_FILE.
-	if path := writeAddressFile(d, cfg, ln); path != "" {
+	if path := writeAddressFile(d, cfg, ln, condorVersion); path != "" {
 		defer func() { _ = os.Remove(path) }()
 	}
 
@@ -281,7 +284,7 @@ func run() error {
 		ScheddName:        name,
 		ScheddAddr:        scheddSinful,
 		UIDDomain:         uidDomain,
-		ShadowVersion:     detectCondorVersion(),
+		ShadowVersion:     condorVersion,
 		AliveInterval:     configInt(cfg, "ALIVE_INTERVAL", 300),
 		// How often the core sweeps claim leases (renewing live runs, reaping dead
 		// matches). Configurable so tests can exercise several sweep ticks over a
@@ -594,7 +597,7 @@ func schedAddr(d *daemon.Daemon, ln net.Listener) string {
 // as ancient — pushing condor_submit -spool onto the legacy SPOOL_JOB_FILES
 // protocol this schedd does not speak. Returns the path written (for cleanup),
 // or "" if none.
-func writeAddressFile(d *daemon.Daemon, cfg *config.Config, ln net.Listener) string {
+func writeAddressFile(d *daemon.Daemon, cfg *config.Config, ln net.Listener, condorVersion string) string {
 	path, ok := cfg.Get("SCHEDD_ADDRESS_FILE")
 	if !ok || path == "" {
 		logDir, ok := cfg.Get("LOG")
@@ -604,7 +607,7 @@ func writeAddressFile(d *daemon.Daemon, cfg *config.Config, ln net.Listener) str
 		path = filepath.Join(logDir, ".schedd_address")
 	}
 	content := "<" + schedAddr(d, ln) + ">\n" +
-		detectCondorVersion() + "\n" +
+		condorVersion + "\n" +
 		fmt.Sprintf("$CondorPlatform: %s_%s $\n", runtime.GOARCH, runtime.GOOS)
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		slog.Warn("could not write schedd address file", "path", path, "err", err)
@@ -741,20 +744,4 @@ func submittersFn(q *queue.Queue) func() []advertise.Submitter {
 		}
 		return out
 	}
-}
-
-// detectCondorVersion returns a "$CondorVersion: ...$" string for the shadow to
-// present to the starter, so the starter treats us as a modern peer (enabling
-// job_termination, event_notification, request_guidance). It reads condor_version
-// from the environment, falling back to a plausible modern string.
-func detectCondorVersion() string {
-	if out, err := exec.Command("condor_version").Output(); err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "$CondorVersion:") {
-				return line
-			}
-		}
-	}
-	return "$CondorVersion: 25.0.0 2025-01-01 BuildID: golang-ap $"
 }
