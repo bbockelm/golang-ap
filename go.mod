@@ -3,12 +3,12 @@ module github.com/bbockelm/golang-ap
 go 1.26.0
 
 require (
-	github.com/PelicanPlatform/classad v0.44.1
-	github.com/PelicanPlatform/classad/collections v0.44.1
-	github.com/htcondor/cedar v0.7.17
-	github.com/htcondor/golang-htcondor v0.26.1
+	github.com/PelicanPlatform/classad v0.54.1
+	github.com/PelicanPlatform/classad/collections v0.54.1
+	github.com/htcondor/cedar v0.7.25
+	github.com/htcondor/golang-htcondor v0.32.0
 	github.com/prometheus/client_golang v1.25.0
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 )
 
 require (
@@ -20,7 +20,7 @@ require (
 	github.com/dgraph-io/ristretto/v2 v2.4.2 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/glebarez/go-sqlite v1.23.0 // indirect
-	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
+	github.com/golang-jwt/jwt/v5 v5.4.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/hashicorp/go-uuid v1.0.3 // indirect
 	github.com/jcmturner/aescts/v2 v2.0.0 // indirect
@@ -44,7 +44,7 @@ require (
 	github.com/sethvargo/go-retry v0.4.0 // indirect
 	github.com/tidwall/btree v1.8.1 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sync v0.22.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
