@@ -3,10 +3,10 @@ module github.com/bbockelm/golang-ap
 go 1.26.0
 
 require (
-	github.com/PelicanPlatform/classad v0.54.1
-	github.com/PelicanPlatform/classad/collections v0.54.1
+	github.com/PelicanPlatform/classad v0.55.0
+	github.com/PelicanPlatform/classad/collections v0.55.0
 	github.com/htcondor/cedar v0.7.25
-	github.com/htcondor/golang-htcondor v0.32.0
+	github.com/htcondor/golang-htcondor v0.35.1
 	github.com/prometheus/client_golang v1.25.0
 	golang.org/x/crypto v0.60.0
 )
