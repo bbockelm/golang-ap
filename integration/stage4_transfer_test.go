@@ -32,6 +32,7 @@ import (
 	htcondor "github.com/htcondor/golang-htcondor"
 	"github.com/htcondor/golang-htcondor/startd"
 
+	"github.com/bbockelm/golang-ap/internal/condorversion"
 	"github.com/bbockelm/golang-ap/internal/match"
 	"github.com/bbockelm/golang-ap/shadow"
 )
@@ -236,7 +237,7 @@ STARTER_DEBUG = D_SECURITY:2 D_SYSCALLS:2 D_FULLDEBUG
 		ClaimID:          claimID,
 		TransferEndpoint: endpoint,
 		ShadowAddr:       schedulerAddr,
-		ShadowVersion:    localCondorVersion(t),
+		ShadowVersion:    condorversion.String(),
 		UIDDomain:        uidDomain,
 		Startd:           sc,
 		OnEvent: func(e shadow.Event) {

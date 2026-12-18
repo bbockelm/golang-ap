@@ -14,8 +14,8 @@ import (
 	"github.com/htcondor/cedar/commands"
 	htcondor "github.com/htcondor/golang-htcondor"
 	"github.com/htcondor/golang-htcondor/logging"
-	"github.com/htcondor/golang-htcondor/version"
 
+	"github.com/bbockelm/golang-ap/internal/condorversion"
 	"github.com/bbockelm/golang-ap/internal/stats"
 )
 
@@ -179,7 +179,7 @@ func (a *Advertiser) buildSubmitterAd(sub Submitter) *classad.ClassAd {
 	_ = ad.Set("WeightedIdleJobs", sub.Idle)
 	_ = ad.Set("WeightedRunningJobs", sub.Running)
 	_ = ad.Set("FlockedJobs", 0)
-	_ = ad.Set("CondorVersion", condorVersionString())
+	_ = ad.Set("CondorVersion", condorversion.String())
 	_ = ad.Set("CondorPlatform", condorPlatformString())
 	_ = ad.Set("UpdateSequenceNumber", a.submitSeq)
 	return ad
@@ -198,7 +198,7 @@ func (a *Advertiser) buildAd() *classad.ClassAd {
 	_ = ad.Set("Machine", a.machine)
 	_ = ad.Set("MyAddress", addr)
 	_ = ad.Set("ScheddIpAddr", addr)
-	_ = ad.Set("CondorVersion", condorVersionString())
+	_ = ad.Set("CondorVersion", condorversion.String())
 	_ = ad.Set("CondorPlatform", condorPlatformString())
 	_ = ad.Set("DaemonStartTime", a.startTime.Unix())
 	_ = ad.Set("UpdateSequenceNumber", a.seq)
@@ -248,23 +248,6 @@ func (a *Advertiser) setStatAttrs(ad *classad.ClassAd) {
 	_ = ad.Set("MatchesReceived", s.MatchesReceived)
 	_ = ad.Set("NegotiationCycles", s.NegotiationCycles)
 	_ = ad.Set("ScheddUptime", s.UptimeSeconds)
-}
-
-// condorVersionString renders the "$CondorVersion: ... $" banner the pool uses
-// to identify a daemon's build, tagging it as golang-ap.
-//
-// The leading token MUST parse as a numeric x.y.z: C++ tools feed this ad
-// attribute into CondorVersionInfo to version-gate wire protocols, and an
-// unparseable version (a "dev" build) reads as pre-6.7.7, pushing e.g.
-// condor_submit -spool onto the legacy SPOOL_JOB_FILES protocol (no perms, no
-// go-ahead, no transfer acks) that the Go schedd does not speak.
-func condorVersionString() string {
-	v := version.Get()
-	num := v.Version
-	if num == "" || num[0] < '0' || num[0] > '9' {
-		num = "25.0.0"
-	}
-	return fmt.Sprintf("$CondorVersion: %s 2025-01-01 BuildID: golang-ap-%s $", num, v.Commit)
 }
 
 func condorPlatformString() string {
