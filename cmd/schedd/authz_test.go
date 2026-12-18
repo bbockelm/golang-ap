@@ -25,6 +25,7 @@ import (
 	"github.com/htcondor/golang-htcondor/logging"
 	hqmgmt "github.com/htcondor/golang-htcondor/qmgmt"
 
+	"github.com/bbockelm/golang-ap/internal/condorversion"
 	"github.com/bbockelm/golang-ap/internal/factory"
 	"github.com/bbockelm/golang-ap/internal/match"
 	"github.com/bbockelm/golang-ap/internal/negotiate"
@@ -60,7 +61,6 @@ type authzSchedd struct {
 	stats     *stats.Collector
 	records   chan slog.Record
 	reconfigs atomic.Int32
-	version   string // the CondorVersion the schedd advertises
 }
 
 // startAuthzSchedd serves the schedd's commands with the ALLOW_/DENY_
@@ -94,12 +94,10 @@ func startAuthzSchedd(t *testing.T, knobs map[string]string) *authzSchedd {
 	}
 
 	// As run() builds it.
-	sec, err := d.ServerSecurityConfig(commands.QUERY_SCHEDD_ADS, "DAEMON")
+	sec, err := scheddSecurityConfig(d)
 	if err != nil {
 		t.Fatal(err)
 	}
-	as.version = detectCondorVersion(condorLauncher(cfg, as.log))
-	sec.RemoteVersion = as.version
 	as.cache = security.NewSessionCache()
 	sec.SessionCache = as.cache
 	srv := cedarserver.New(sec)
@@ -669,8 +667,11 @@ func TestCommandLevelsMatchCxx(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const version = "$CondorVersion: 25.8.0 2026-03-11 $"
-	sec := &security.SecurityConfig{SessionCache: security.NewSessionCache(), RemoteVersion: version}
+	sec, err := scheddSecurityConfig(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec.SessionCache = security.NewSessionCache()
 	srv := cedarserver.New(sec)
 	az, err := daemon.NewAuthz(cfg, authzOptions())
 	if err != nil {
@@ -722,8 +723,8 @@ func TestCommandLevelsMatchCxx(t *testing.T) {
 		if forced := got.Authentication == security.SecurityRequired; forced != tc.forceAuth {
 			t.Errorf("%s negotiated with authentication required = %v, want %v", name, forced, tc.forceAuth)
 		}
-		if got.RemoteVersion != version {
-			t.Errorf("%s policy advertises version %q, want %q", name, got.RemoteVersion, version)
+		if want := condorversion.String(); got.RemoteVersion != want {
+			t.Errorf("%s policy advertises version %q, want %q", name, got.RemoteVersion, want)
 		}
 	}
 }
@@ -735,7 +736,7 @@ func TestCommandLevelsMatchCxx(t *testing.T) {
 // a reconfig sets it, a CONFIG command under SEC_DEFAULT_* rather than
 // SEC_DAEMON_*, and a forceAuthCommands command requires authentication
 // whatever its level's policy says. Every handshake advertises the schedd's
-// detected CondorVersion. Every ALLOW_<level> admits anyone, so a refused
+// CondorVersion. Every ALLOW_<level> admits anyone, so a refused
 // handshake is the security policy's doing, not authorization's.
 func TestCommandsNegotiateAtTheirLevel(t *testing.T) {
 	knobs := map[string]string{"SEC_DAEMON_AUTHENTICATION": "REQUIRED"}
@@ -760,8 +761,8 @@ func TestCommandsNegotiateAtTheirLevel(t *testing.T) {
 			t.Errorf("%s: authenticated %s refused: %v", phase, name, err)
 			return
 		}
-		if v := cl.GetSecurityNegotiation().ServerConfig.RemoteVersion; v != as.version {
-			t.Errorf("%s: %s negotiated with the schedd advertising version %q, want %q", phase, name, v, as.version)
+		if v, want := cl.GetSecurityNegotiation().ServerConfig.RemoteVersion, condorversion.String(); v != want {
+			t.Errorf("%s: %s negotiated with the schedd advertising version %q, want %q", phase, name, v, want)
 		}
 	}
 
@@ -793,7 +794,7 @@ func TestCommandsNegotiateAtTheirLevel(t *testing.T) {
 }
 
 // TestResumedSessionAdvertisesVersion: a connection that resumes a cached
-// session with the schedd sees the schedd's detected CondorVersion in the
+// session with the schedd sees the schedd's CondorVersion in the
 // resume reply, as the connection that negotiated the session did, not
 // cedar's built-in default. A C++ peer gates wire features on the version.
 func TestResumedSessionAdvertisesVersion(t *testing.T) {
@@ -810,8 +811,8 @@ func TestResumedSessionAdvertisesVersion(t *testing.T) {
 			if neg.SessionResumed != resume {
 				t.Fatalf("%s: session resumed = %v, want %v", name, neg.SessionResumed, resume)
 			}
-			if v := neg.ServerConfig.RemoteVersion; v != as.version {
-				t.Errorf("%s (resume=%v): schedd advertised version %q, want %q", name, resume, v, as.version)
+			if v, want := neg.ServerConfig.RemoteVersion, condorversion.String(); v != want {
+				t.Errorf("%s (resume=%v): schedd advertised version %q, want %q", name, resume, v, want)
 			}
 		}
 	}

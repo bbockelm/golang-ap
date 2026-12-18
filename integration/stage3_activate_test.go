@@ -32,6 +32,7 @@ import (
 	htcondor "github.com/htcondor/golang-htcondor"
 	"github.com/htcondor/golang-htcondor/startd"
 
+	"github.com/bbockelm/golang-ap/internal/condorversion"
 	"github.com/bbockelm/golang-ap/internal/match"
 	"github.com/bbockelm/golang-ap/shadow"
 )
@@ -216,7 +217,7 @@ STARTER_DEBUG = D_SYSCALLS:2 D_FULLDEBUG
 	sh, err := shadow.New(ac.Stream(), ac, shadow.Config{
 		JobAd:         jobAd,
 		ShadowAddr:    schedulerAddr,
-		ShadowVersion: localCondorVersion(t),
+		ShadowVersion: condorversion.String(),
 		UIDDomain:     uidDomain,
 		Startd:        sc,
 		OnEvent: func(e shadow.Event) {
@@ -346,24 +347,6 @@ func waitForSlotStateActivity(t *testing.T, configFile, slotName, wantState, wan
 	}
 	t.Logf("last condor_status: %s", runCondorAllowErr(configFile, 15*time.Second, "condor_status", "-af", "Name", "State", "Activity"))
 	return false
-}
-
-// localCondorVersion returns the local "$CondorVersion: ...$" string so the
-// starter treats the Go shadow as a modern peer (enabling job_termination,
-// event_notification, request_guidance, dprintf_stats). Falls back to a
-// plausible modern string if condor_version is unavailable.
-func localCondorVersion(t *testing.T) string {
-	t.Helper()
-	out, err := exec.Command("condor_version").Output()
-	if err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "$CondorVersion:") {
-				return line
-			}
-		}
-	}
-	return "$CondorVersion: 25.0.0 2025-01-01 BuildID: 0 $"
 }
 
 // condorConfigVal fetches one param from the harness config (empty on error).
