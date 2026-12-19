@@ -5,10 +5,10 @@ go 1.26.0
 require (
 	github.com/PelicanPlatform/classad v0.55.0
 	github.com/PelicanPlatform/classad/collections v0.55.0
-	github.com/htcondor/cedar v0.7.25
-	github.com/htcondor/golang-htcondor v0.35.1
+	github.com/htcondor/cedar v0.7.28
+	github.com/htcondor/golang-htcondor v0.38.0
 	github.com/prometheus/client_golang v1.25.0
-	golang.org/x/crypto v0.60.0
+	golang.org/x/crypto v0.61.0
 )
 
 require (
@@ -44,9 +44,9 @@ require (
 	github.com/sethvargo/go-retry v0.4.0 // indirect
 	github.com/tidwall/btree v1.8.1 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sync v0.22.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	modernc.org/libc v1.74.3 // indirect
