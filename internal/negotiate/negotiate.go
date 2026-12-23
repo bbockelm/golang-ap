@@ -17,6 +17,11 @@
 //     REJECTED(426) / REJECTED_WITH_REASON(476)
 //     END_NEGOTIATE(425)                 -> round over; keep the socket for next cycle
 //
+// A request batch answered with NO_MORE_JOBS and no JOB_INFO also ends the round
+// (sendResourceRequestList / sendJobInfo set m_negotiation_finished): the
+// negotiator sends no END_NEGOTIATE after it (ResourceRequestList::tryRetrieve),
+// so the socket goes straight back to waiting for the next NEGOTIATE.
+//
 // Resource-request-list batching (BuildPrioRecArray + resource_request_list in
 // schedd.cpp, sendResourceRequestList/nextJob in schedd_negotiate.cpp): idle jobs
 // are streamed from the queue in negotiator priority order and folded into groups
@@ -132,8 +137,8 @@ type round struct {
 }
 
 // Handle serves one NEGOTIATE command (one negotiation round). It runs the inner
-// opcode loop until END_NEGOTIATE (then keeps the socket alive for the next cycle)
-// or the negotiator closes the connection.
+// opcode loop until END_NEGOTIATE or a bare NO_MORE_JOBS (then keeps the socket
+// alive for the next cycle) or the negotiator closes the connection.
 func (h *Handler) Handle(ctx context.Context, c *cedarserver.Conn) error {
 	// Header: the leading command int was already consumed (by the handshake on a
 	// fresh socket, or by cedar's keepalive read on a warm one). Read the header
@@ -177,18 +182,22 @@ func (h *Handler) Handle(ctx context.Context, c *cedarserver.Conn) error {
 		}
 
 		switch op {
-		case commands.SEND_JOB_INFO:
-			if err := r.sendRequests(ctx, c, 1); err != nil {
-				return err
+		case commands.SEND_JOB_INFO, commands.SEND_RESOURCE_REQUEST_LIST:
+			n := 1
+			if op == commands.SEND_RESOURCE_REQUEST_LIST {
+				v, err := msg.GetInt(ctx)
+				if err != nil {
+					return fmt.Errorf("negotiate: reading resource-request count: %w", err)
+				}
+				n = int(v)
 			}
-
-		case commands.SEND_RESOURCE_REQUEST_LIST:
-			n, err := msg.GetInt(ctx)
+			ended, err := r.sendRequests(ctx, c, n)
 			if err != nil {
-				return fmt.Errorf("negotiate: reading resource-request count: %w", err)
-			}
-			if err := r.sendRequests(ctx, c, int(n)); err != nil {
 				return err
+			}
+			if ended {
+				r.finish(c)
+				return nil
 			}
 
 		case commands.PERMISSION_AND_AD:
@@ -211,11 +220,7 @@ func (h *Handler) Handle(ctx context.Context, c *cedarserver.Conn) error {
 			r.handleReject(reason)
 
 		case commands.END_NEGOTIATE:
-			h.log.Info(logging.DestinationGeneral, "NEGOTIATE round finished",
-				"submitter", owner, "matched", r.matched, "requests_sent", r.sent)
-			// Keep the socket for the negotiator's next cycle (it reuses it with a
-			// bare NEGOTIATE command int, no re-handshake).
-			c.KeepAlive()
+			r.finish(c)
 			return nil
 
 		default:
@@ -249,21 +254,30 @@ func buildProjection(header *classad.ClassAd) []string {
 	return out
 }
 
+// finish ends the round and keeps the socket for the negotiator's next cycle (it
+// reuses it with a bare NEGOTIATE command int, no re-handshake).
+func (r *round) finish(c *cedarserver.Conn) {
+	r.h.log.Info(logging.DestinationGeneral, "NEGOTIATE round finished",
+		"submitter", r.owner, "matched", r.matched, "requests_sent", r.sent)
+	c.KeepAlive()
+}
+
 // sendRequests answers a SEND_JOB_INFO (n==1) or SEND_RESOURCE_REQUEST_LIST (n
 // requests) by pulling up to n groups off the priority cursor and sending each as
 // one JOB_INFO. When the cursor is exhausted mid-batch it sends a single
 // NO_MORE_JOBS and stops (matching sendResourceRequestList in schedd_negotiate.cpp).
-func (r *round) sendRequests(ctx context.Context, c *cedarserver.Conn, n int) error {
+// ended reports that the batch was a bare NO_MORE_JOBS, which ends the round.
+func (r *round) sendRequests(ctx context.Context, c *cedarserver.Conn, n int) (ended bool, err error) {
 	for i := 0; i < n; i++ {
 		g, ok := r.next()
 		if !ok {
-			return r.sendNoMoreJobs(ctx, c)
+			return i == 0, r.sendNoMoreJobs(ctx, c)
 		}
 		if err := r.sendGroup(ctx, c, g); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // sendGroup registers a group for match reassignment and sends its representative
