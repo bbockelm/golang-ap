@@ -413,12 +413,18 @@ func (s *Scheduler) SetSysPolicy(p *policy.System) { s.sysPolicy.Store(p) }
 func (s *Scheduler) ShadowsRunning() int { return int(s.runningGauge.Load()) }
 
 // Submit enqueues an event for the loop. Safe to call from any goroutine.
-func (s *Scheduler) Submit(ev Event) {
+func (s *Scheduler) Submit(ev Event) { s.trySubmit(ev) }
+
+// trySubmit is Submit, reporting whether the event was queued. A full queue
+// drops it.
+func (s *Scheduler) trySubmit(ev Event) bool {
 	select {
 	case s.events <- ev:
+		return true
 	default:
 		s.log.Warn(logging.DestinationGeneral, "scheduler event queue full; dropping event",
 			"event", fmt.Sprintf("%T", ev))
+		return false
 	}
 }
 
@@ -469,10 +475,18 @@ func (s *Scheduler) Drain(grace time.Duration) {
 // OnMatch is the callback the NEGOTIATE handler hands each granted match.
 func (s *Scheduler) OnMatch(m negotiate.Match) {
 	s.stats.IncMatchesReceived()
-	if m.Cluster >= 0 && m.Proc >= 0 {
+	reserved := m.Cluster >= 0 && m.Proc >= 0
+	if reserved {
 		s.matched.reserve(jobKey{m.Cluster, m.Proc})
 	}
-	s.Submit(evMatch{m})
+	if s.trySubmit(evMatch{m}) {
+		return
+	}
+	// Dropped: handleMatch will never settle the reservation or use the claim.
+	if reserved {
+		s.matched.settle(jobKey{m.Cluster, m.Proc}, false)
+	}
+	go releaseClaim(m.ClaimID)
 }
 
 // HasMatch reports whether the schedd holds a match for job c.p: one handed to
