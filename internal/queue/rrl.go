@@ -69,6 +69,27 @@ type RequestGroup struct {
 	JobIDs   []JobID
 }
 
+// IdleJobs iterates one submitter's idle jobs (see IdleRequestGroups for how
+// the submitter name is read) in negotiator priority order, the order of the C++
+// schedd's PrioRec array, over an O(1) snapshot taken when iteration begins.
+// Ads without a ClusterId/ProcId are skipped.
+func (q *Queue) IdleJobs(submitter string) iter.Seq2[JobID, *classad.ClassAd] {
+	return func(yield func(JobID, *classad.ClassAd) bool) {
+		part := classad.NewStringValue(shortName(submitter))
+		for oa := range q.coll.Ordered(idleOrderedIndex, part, collections.OrderCursor{}) {
+			ad := oa.Ad
+			c, okc := ad.EvaluateAttrInt("ClusterId")
+			p, okp := ad.EvaluateAttrInt("ProcId")
+			if !okc || !okp {
+				continue
+			}
+			if !yield(JobID{int(c), int(p)}, ad) {
+				return
+			}
+		}
+	}
+}
+
 // IdleRequestGroups returns a lazy iterator over the RRL groups for one
 // submitter (see SubmitterCounts; only its owner part, before the last '@', is
 // used), in negotiator priority order. projection is the set of significant
@@ -84,26 +105,32 @@ type RequestGroup struct {
 // NEGOTIATE handler re-verifies each job is still idle when it assigns a match, so
 // such a job is skipped at match time.
 func (q *Queue) IdleRequestGroups(submitter string, projection []string) iter.Seq[RequestGroup] {
+	return q.IdleRequestGroupsExcept(submitter, projection, nil)
+}
+
+// IdleRequestGroupsExcept is IdleRequestGroups leaving out every job for which
+// skip reports true, before grouping: the jobs on either side of a skipped job
+// still fold into one group when their projections are equal. The C++ schedd
+// leaves jobs with a match in flight out of the resource-request list the same
+// way (Scheduler::negotiate, schedd.cpp). skip is called as the cursor advances;
+// nil skips nothing.
+func (q *Queue) IdleRequestGroupsExcept(submitter string, projection []string, skip func(JobID) bool) iter.Seq[RequestGroup] {
 	return func(yield func(RequestGroup) bool) {
-		part := classad.NewStringValue(shortName(submitter))
 		var cur RequestGroup
 		have := false
-		for oa := range q.coll.Ordered(idleOrderedIndex, part, collections.OrderCursor{}) {
-			ad := oa.Ad
-			c, okc := ad.EvaluateAttrInt("ClusterId")
-			p, okp := ad.EvaluateAttrInt("ProcId")
-			if !okc || !okp {
+		for id, ad := range q.IdleJobs(submitter) {
+			if skip != nil && skip(id) {
 				continue
 			}
 			sum := collections.ProjectionChecksum(ad, projection)
 			if have && sum == cur.Checksum {
-				cur.JobIDs = append(cur.JobIDs, JobID{int(c), int(p)})
+				cur.JobIDs = append(cur.JobIDs, id)
 				continue
 			}
 			if have && !yield(cur) {
 				return
 			}
-			cur = RequestGroup{Checksum: sum, Rep: ad, JobIDs: []JobID{{int(c), int(p)}}}
+			cur = RequestGroup{Checksum: sum, Rep: ad, JobIDs: []JobID{id}}
 			have = true
 		}
 		if have {

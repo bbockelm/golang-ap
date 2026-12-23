@@ -27,10 +27,18 @@
 // are streamed from the queue in negotiator priority order and folded into groups
 // of consecutive jobs sharing a significant-attribute projection. Each group is
 // offered as ONE request carrying ResourceRequestCount = the group size, so the
-// negotiator may hand back several matches for a single request. A PERMISSION_AND_AD
-// echoes the representative job's _condor_RESOURCE_CLUSTER/PROC; the handler assigns
-// that match to the next still-idle job of the group (re-verifying idle against the
-// live queue). A REJECTED marks the whole group done for the round.
+// negotiator may hand back several matches for a single request. Jobs that already
+// have a match are left out of the list, and a group whose autocluster the
+// negotiator rejected is not offered again in the round.
+//
+// A PERMISSION_AND_AD echoes the representative job's _condor_RESOURCE_CLUSTER/PROC
+// and nothing else about the request. As in MainScheddNegotiate::scheduler_handleMatch
+// (schedd.cpp), the match goes to the representative if it is still idle and has no
+// match; otherwise to another idle, unmatched job of the submitter. The handler keeps
+// no request state between rounds, so this works the same whether the request was
+// sent in this round or, with the negotiator's prefetch (NEGOTIATOR_PREFETCH_REQUESTS),
+// in an earlier round that ended right after the request list: the prefetch round
+// fetches the list and ends, and the matches for it arrive in the next NEGOTIATE.
 //
 // The negotiator reuses one cached socket across cycles (matchmaker.cpp: on a warm
 // socket it writes a bare command int with no re-handshake), so at END_NEGOTIATE we
@@ -48,6 +56,7 @@ import (
 	"strings"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/htcondor/cedar/commands"
 	"github.com/htcondor/cedar/message"
 	cedarserver "github.com/htcondor/cedar/server"
@@ -59,13 +68,14 @@ import (
 
 // HTCondor resource-request / diagnostic attribute names (condor_attributes.h).
 const (
-	attrResourceRequestCount   = "_condor_RESOURCE_COUNT"
-	attrResourceRequestCluster = "_condor_RESOURCE_CLUSTER"
-	attrResourceRequestProc    = "_condor_RESOURCE_PROC"
-	attrAutoClusterID          = "AutoClusterId"
-	attrWantMatchDiagnostics   = "WantMatchDiagnostics"
-	attrWantPslotPreemption    = "WantPslotPreemption"
-	attrAutoClusterAttrs       = "AutoClusterAttrs"
+	attrResourceRequestCount     = "_condor_RESOURCE_COUNT"
+	attrResourceRequestCluster   = "_condor_RESOURCE_CLUSTER"
+	attrResourceRequestProc      = "_condor_RESOURCE_PROC"
+	attrAutoClusterID            = "AutoClusterId"
+	attrWantMatchDiagnostics     = "WantMatchDiagnostics"
+	attrWantPslotPreemption      = "WantPslotPreemption"
+	attrAutoClusterAttrs         = "AutoClusterAttrs"
+	attrMatchedConcurrencyLimits = "MatchedConcurrencyLimits"
 )
 
 // alwaysSignificant are the job attributes the schedd always folds into the RRL
@@ -90,10 +100,11 @@ type Match struct {
 // Handler answers NEGOTIATE for one schedd. It reads idle jobs from the queue and
 // forwards granted matches to onMatch (the scheduler core's Submit path).
 type Handler struct {
-	q       *queue.Queue
-	log     *logging.Logger
-	onMatch func(Match)
-	stats   *stats.Collector
+	q        *queue.Queue
+	log      *logging.Logger
+	onMatch  func(Match)
+	hasMatch func(cluster, proc int) bool
+	stats    *stats.Collector
 }
 
 // New builds a NEGOTIATE handler. onMatch is invoked (from the handler goroutine)
@@ -101,6 +112,13 @@ type Handler struct {
 func New(q *queue.Queue, log *logging.Logger, onMatch func(Match)) *Handler {
 	return &Handler{q: q, log: log, onMatch: onMatch}
 }
+
+// SetHasMatch wires the scheduler's record of which jobs it holds a match for
+// (the C++ schedd's FindMrecByJobID). Jobs it reports are left out of resource
+// requests and are not given another match. It must count a match from the
+// moment onMatch is called. nil (the default) reports none, leaving only the
+// matches given in the current round.
+func (h *Handler) SetHasMatch(fn func(cluster, proc int) bool) { h.hasMatch = fn }
 
 // SetStats wires the stats collector so each negotiation round the schedd handles
 // is counted (NegotiationCycles). nil-safe.
@@ -112,28 +130,34 @@ func (h *Handler) Register(srv *cedarserver.Server) {
 	srv.Handle(commands.NEGOTIATE, h.Handle, "NEGOTIATOR")
 }
 
-// groupState tracks one offered resource-request group for the duration of a
-// round: its jobs in priority order, how many have been assigned to matches, and
-// whether the negotiator rejected the whole group.
+// groupState tracks, for the duration of a round, the jobs of one resource
+// request in priority order and how far match assignment has got through them.
+// It is a group offered in this round, or one rebuilt from the queue for a match
+// to a request sent in an earlier round.
 type groupState struct {
 	rep       queue.JobID
 	acid      int64
 	ids       []queue.JobID
 	assignIdx int
-	rejected  bool
 }
 
-// round is the mutable per-negotiation state: the open priority cursor over the
-// submitter's idle jobs plus the bookkeeping to reassign batched matches.
+// round is the per-negotiation state, discarded when the round ends as the C++
+// ScheddNegotiate is: the open priority cursor over the submitter's idle jobs
+// plus the bookkeeping to assign batched matches. Nothing carries over to the
+// next round except, through the scheduler (Handler.hasMatch), which jobs hold
+// a match.
 type round struct {
-	h       *Handler
-	owner   string
-	next    func() (queue.RequestGroup, bool)
-	stop    func()
-	byRep   map[queue.JobID]*groupState
-	last    *groupState // most recently offered group (for a reasonless REJECTED)
-	sent    int
-	matched int
+	h          *Handler
+	owner      string
+	projection []string
+	next       func() (queue.RequestGroup, bool)
+	stop       func()
+	byRep      map[queue.JobID]*groupState
+	last       *groupState          // most recently offered group (for a reasonless REJECTED)
+	rejected   map[int64]bool       // autoclusters the negotiator rejected this round
+	assigned   map[queue.JobID]bool // jobs given a match this round
+	sent       int
+	matched    int
 }
 
 // Handle serves one NEGOTIATE command (one negotiation round). It runs the inner
@@ -160,14 +184,15 @@ func (h *Handler) Handle(ctx context.Context, c *cedarserver.Conn) error {
 	h.log.Info(logging.DestinationGeneral, "NEGOTIATE started",
 		"submitter", owner, "remote", c.RemoteAddr, "sig_attrs", strings.Join(projection, ","))
 
-	next, stop := iter.Pull(h.q.IdleRequestGroups(owner, projection))
 	r := &round{
-		h:     h,
-		owner: owner,
-		next:  next,
-		stop:  stop,
-		byRep: map[queue.JobID]*groupState{},
+		h:          h,
+		owner:      owner,
+		projection: projection,
+		byRep:      map[queue.JobID]*groupState{},
+		rejected:   map[int64]bool{},
+		assigned:   map[queue.JobID]bool{},
 	}
+	r.next, r.stop = iter.Pull(h.q.IdleRequestGroupsExcept(owner, projection, r.matchedJob))
 	defer r.stop()
 
 	for {
@@ -264,27 +289,37 @@ func (r *round) finish(c *cedarserver.Conn) {
 
 // sendRequests answers a SEND_JOB_INFO (n==1) or SEND_RESOURCE_REQUEST_LIST (n
 // requests) by pulling up to n groups off the priority cursor and sending each as
-// one JOB_INFO. When the cursor is exhausted mid-batch it sends a single
-// NO_MORE_JOBS and stops (matching sendResourceRequestList in schedd_negotiate.cpp).
-// ended reports that the batch was a bare NO_MORE_JOBS, which ends the round.
+// one JOB_INFO. A group whose autocluster the negotiator rejected this round is
+// skipped (ScheddNegotiate::nextJob). When the cursor is exhausted mid-batch it
+// sends a single NO_MORE_JOBS and stops (matching sendResourceRequestList in
+// schedd_negotiate.cpp). ended reports that the batch was a bare NO_MORE_JOBS,
+// which ends the round.
 func (r *round) sendRequests(ctx context.Context, c *cedarserver.Conn, n int) (ended bool, err error) {
-	for i := 0; i < n; i++ {
+	for i := 0; i < n; {
 		g, ok := r.next()
 		if !ok {
 			return i == 0, r.sendNoMoreJobs(ctx, c)
 		}
+		if r.rejected[groupACID(g)] {
+			continue
+		}
 		if err := r.sendGroup(ctx, c, g); err != nil {
 			return false, err
 		}
+		i++
 	}
 	return false, nil
 }
+
+// groupACID is the autocluster id offered for a group: its projection checksum,
+// folded to a positive int as the negotiator reads it.
+func groupACID(g queue.RequestGroup) int64 { return int64(uint32(g.Checksum) & 0x7fffffff) }
 
 // sendGroup registers a group for match reassignment and sends its representative
 // job ad with ResourceRequestCount = the group size.
 func (r *round) sendGroup(ctx context.Context, c *cedarserver.Conn, g queue.RequestGroup) error {
 	rep := g.JobIDs[0]
-	acid := int64(uint32(g.Checksum) & 0x7fffffff)
+	acid := groupACID(g)
 	gs := &groupState{rep: rep, acid: acid, ids: g.JobIDs}
 	r.byRep[rep] = gs
 	r.last = gs
@@ -324,24 +359,22 @@ func (r *round) sendNoMoreJobs(ctx context.Context, c *cedarserver.Conn) error {
 	return nil
 }
 
-// handleMatch assigns one PERMISSION_AND_AD to the next still-idle job of the
-// group the negotiator matched, then forwards it to the scheduler core. The match
-// ad echoes the representative job's _condor_RESOURCE_CLUSTER/PROC; that locates
-// the group, and the actual job to run is the next idle member (skipping members
-// held/removed since the round began, verified against the live queue).
+// handleMatch assigns one PERMISSION_AND_AD to a job and forwards it to the
+// scheduler core. The match ad names only the request's representative job
+// (_condor_RESOURCE_CLUSTER/PROC). As MainScheddNegotiate::scheduler_handleMatch
+// does, the match goes to the representative when it can take it (still idle, no
+// match); otherwise to another job (pickJob). With no job for it, the match goes
+// to the core with job -1.-1, and the core releases the claim.
 func (r *round) handleMatch(m Match) {
 	rep := queue.JobID{Cluster: m.Cluster, Proc: m.Proc}
-	if gs := r.byRep[rep]; gs != nil {
-		job, ok := gs.nextIdle(r.h.q)
-		if !ok {
-			r.h.log.Debug(logging.DestinationGeneral, "match for group with no idle jobs left; releasing",
-				"submitter", r.owner, "representative", fmt.Sprintf("%d.%d", rep.Cluster, rep.Proc))
-			m.Cluster, m.Proc = -1, -1 // core releases the surplus claim
-		} else {
-			m.Cluster, m.Proc = job.Cluster, job.Proc
-		}
-	}
-	if m.Cluster >= 0 {
+	job, ok := r.pickJob(rep, m.MatchAd)
+	if !ok {
+		r.h.log.Info(logging.DestinationGeneral, "NEGOTIATE match has no idle job to run; releasing",
+			"submitter", r.owner, "representative", fmt.Sprintf("%d.%d", rep.Cluster, rep.Proc), "slot", m.SlotName)
+		m.Cluster, m.Proc = -1, -1
+	} else {
+		m.Cluster, m.Proc = job.Cluster, job.Proc
+		r.assigned[job] = true
 		r.matched++
 		r.h.log.Info(logging.DestinationGeneral, "NEGOTIATE match granted",
 			"submitter", r.owner, "job", fmt.Sprintf("%d.%d", m.Cluster, m.Proc), "slot", m.SlotName)
@@ -351,39 +384,151 @@ func (r *round) handleMatch(m Match) {
 	}
 }
 
-// nextIdle returns the next unassigned, still-idle job of the group, advancing the
-// assignment cursor past every job it inspects. A group the negotiator rejected
-// yields nothing.
-func (gs *groupState) nextIdle(q *queue.Queue) (queue.JobID, bool) {
-	if gs.rejected {
-		return queue.JobID{}, false
+// pickJob chooses the job a match runs: the representative if it can take the
+// match; else the next job of the representative's request that can, in
+// priority order; else, as FindRunnableJob (qmgmt.cpp) does, the submitter's
+// highest-priority job that can and that matches the slot.
+func (r *round) pickJob(rep queue.JobID, slot *classad.ClassAd) (queue.JobID, bool) {
+	if rep.Cluster >= 0 && rep.Proc >= 0 {
+		if r.canTake(rep) {
+			return rep, true
+		}
+		if gs := r.groupFor(rep); gs != nil {
+			if id, ok := gs.next(r.canTake); ok {
+				return id, true
+			}
+		}
 	}
+	return r.findRunnable(slot)
+}
+
+// matchedJob reports whether job id already has a match: one given this round,
+// or one the scheduler holds. Such a job is left out of resource requests (the
+// C++ schedd skips PrioRec entries with match_in_flight) and given no other match.
+func (r *round) matchedJob(id queue.JobID) bool {
+	if r.assigned[id] {
+		return true
+	}
+	return r.h.hasMatch != nil && r.h.hasMatch(id.Cluster, id.Proc)
+}
+
+// canTake reports whether job id can take a match: it is idle and has none
+// (MainScheddNegotiate::scheduler_skipJob).
+func (r *round) canTake(id queue.JobID) bool {
+	return !r.matchedJob(id) && r.h.q.JobStatus(id.Cluster, id.Proc) == queue.StatusIdle
+}
+
+// groupFor returns the request group whose representative is rep. A group not
+// offered in this round -- the negotiator's prefetch sent the request in an
+// earlier round -- is rebuilt from the queue: the submitter's idle jobs whose
+// significant attributes equal the representative's, in priority order. There is
+// none if the representative is gone from the queue.
+func (r *round) groupFor(rep queue.JobID) *groupState {
+	if gs := r.byRep[rep]; gs != nil {
+		return gs
+	}
+	ad, ok := r.h.q.Get(rep.Cluster, rep.Proc)
+	if !ok {
+		return nil
+	}
+	sum := collections.ProjectionChecksum(ad, r.projection)
+	gs := &groupState{rep: rep, acid: int64(uint32(sum) & 0x7fffffff)}
+	for id, jad := range r.h.q.IdleJobs(r.owner) {
+		if collections.ProjectionChecksum(jad, r.projection) == sum {
+			gs.ids = append(gs.ids, id)
+		}
+	}
+	r.byRep[rep] = gs
+	return gs
+}
+
+// next returns the next job of the group, in priority order, for which ok
+// reports true, advancing the assignment cursor past every job it inspects.
+func (gs *groupState) next(ok func(queue.JobID) bool) (queue.JobID, bool) {
 	for gs.assignIdx < len(gs.ids) {
 		id := gs.ids[gs.assignIdx]
 		gs.assignIdx++
-		if q.JobStatus(id.Cluster, id.Proc) == queue.StatusIdle {
+		if ok(id) {
 			return id, true
 		}
 	}
 	return queue.JobID{}, false
 }
 
-// handleReject marks the rejected group done for the round. With
-// WantMatchDiagnostics set, the negotiator appends "|autocluster|cluster.proc|" to
-// the reason, naming the representative job; that identifies the group. A reasonless
-// REJECTED (or one without the suffix) falls back to the most recently offered group.
-func (r *round) handleReject(reason string) {
-	gs := r.last
-	if rep, ok := parseRejectRep(reason); ok {
-		if g := r.byRep[rep]; g != nil {
-			gs = g
-		}
+// findRunnable is FindRunnableJob (qmgmt.cpp) for a match: the submitter's
+// highest-priority idle job without a match whose Requirements and the slot's
+// both accept the other and whose ConcurrencyLimits are the ones the negotiator
+// matched (MatchedConcurrencyLimits). Once one job of an autocluster fails, the
+// rest of that autocluster is passed over.
+func (r *round) findRunnable(slot *classad.ClassAd) (queue.JobID, bool) {
+	if slot == nil {
+		return queue.JobID{}, false
 	}
-	if gs != nil {
-		gs.rejected = true
+	limits, _ := slot.EvaluateAttrString(attrMatchedConcurrencyLimits)
+	failed := map[uint64]bool{}
+	for id, ad := range r.h.q.IdleJobs(r.owner) {
+		if r.matchedJob(id) {
+			continue
+		}
+		sum := collections.ProjectionChecksum(ad, r.projection)
+		if failed[sum] {
+			continue
+		}
+		if !isAMatch(ad, slot) || !strings.EqualFold(jobLimits(ad, slot), limits) {
+			failed[sum] = true
+			continue
+		}
+		return id, true
+	}
+	return queue.JobID{}, false
+}
+
+// isAMatch reports whether the job's and the slot's Requirements each evaluate
+// to true against the other (IsAMatch). Neither ad is modified.
+func isAMatch(job, slot *classad.ClassAd) bool {
+	return requirementsMet(job, slot) && requirementsMet(slot, job)
+}
+
+func requirementsMet(my, target *classad.ClassAd) bool {
+	expr, ok := my.Lookup("Requirements")
+	if !ok || expr == nil {
+		return false
+	}
+	v := my.EvaluateExprAgainst(expr.AST(), target)
+	b, err := v.BoolValue()
+	return v.IsBool() && err == nil && b
+}
+
+// jobLimits is the job's ConcurrencyLimits evaluated against the slot, "" if
+// it has none.
+func jobLimits(job, slot *classad.ClassAd) string {
+	expr, ok := job.Lookup("ConcurrencyLimits")
+	if !ok || expr == nil {
+		return ""
+	}
+	s, err := job.EvaluateExprAgainst(expr.AST(), slot).StringValue()
+	if err != nil {
+		return ""
+	}
+	return s
+}
+
+// handleReject notes a rejected autocluster so the round offers no more of it
+// (ScheddNegotiate::setAutoClusterRejected). With WantMatchDiagnostics set, the
+// negotiator appends "|autocluster|cluster.proc|" to the reason; the autocluster
+// it names is the one rejected, whichever round offered it. A reasonless REJECTED
+// (or one without the suffix) falls back to the most recently offered group.
+func (r *round) handleReject(reason string) {
+	rep := "?"
+	if acid, id, ok := parseRejectSuffix(reason); ok {
+		r.rejected[acid] = true
+		rep = fmt.Sprintf("%d.%d", id.Cluster, id.Proc)
+	} else if r.last != nil {
+		r.rejected[r.last.acid] = true
+		rep = fmt.Sprintf("%d.%d", r.last.rep.Cluster, r.last.rep.Proc)
 	}
 	r.h.log.Debug(logging.DestinationGeneral, "NEGOTIATE request rejected",
-		"submitter", r.owner, "reason", trimReason(reason))
+		"submitter", r.owner, "representative", rep, "reason", trimReason(reason))
 }
 
 // buildRequestAd builds the ad offered to the negotiator for a group: the full
@@ -434,25 +579,29 @@ func (h *Handler) readMatch(ctx context.Context, msg *message.Message) (Match, e
 	return m, nil
 }
 
-// parseRejectRep extracts the representative "cluster.proc" from a reject reason of
-// the form "reason |autocluster|cluster.proc|" (the suffix the negotiator appends
-// when WantMatchDiagnostics is set).
-func parseRejectRep(reason string) (queue.JobID, bool) {
+// parseRejectSuffix extracts the autocluster id and the representative
+// "cluster.proc" from a reject reason of the form "reason |autocluster|cluster.proc|"
+// (the suffix the negotiator appends when WantMatchDiagnostics is set).
+func parseRejectSuffix(reason string) (acid int64, rep queue.JobID, ok bool) {
 	parts := strings.Split(reason, "|")
 	if len(parts) < 3 {
-		return queue.JobID{}, false
+		return 0, queue.JobID{}, false
+	}
+	acid, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+	if err != nil {
+		return 0, queue.JobID{}, false
 	}
 	jid := strings.TrimSpace(parts[2])
 	dot := strings.IndexByte(jid, '.')
 	if dot < 0 {
-		return queue.JobID{}, false
+		return 0, queue.JobID{}, false
 	}
 	c, err1 := strconv.Atoi(jid[:dot])
 	p, err2 := strconv.Atoi(jid[dot+1:])
 	if err1 != nil || err2 != nil {
-		return queue.JobID{}, false
+		return 0, queue.JobID{}, false
 	}
-	return queue.JobID{Cluster: c, Proc: p}, true
+	return acid, queue.JobID{Cluster: c, Proc: p}, true
 }
 
 // trimReason drops the " |autocluster|cluster.proc|" job-id suffix the negotiator
