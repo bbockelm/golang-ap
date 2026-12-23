@@ -320,8 +320,10 @@ func run() error {
 	})
 
 	// NEGOTIATE (416): the negotiator's matchmaking, at NEGOTIATOR like the C++
-	// schedd; granted matches feed the scheduler core.
+	// schedd; granted matches feed the scheduler core, whose record of matched
+	// jobs keeps them out of later requests.
 	neg := negotiate.New(jobQueue, log, scheduler.OnMatch)
+	neg.SetHasMatch(scheduler.HasMatch)
 	neg.SetStats(statsColl)
 	neg.Register(srv)
 

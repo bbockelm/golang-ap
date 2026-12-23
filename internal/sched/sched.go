@@ -265,6 +265,10 @@ type Scheduler struct {
 	// and the core never blocks handing one off.
 	advertiseNudge chan struct{}
 
+	// matched mirrors running's keys plus the matches on their way to the core,
+	// for readers off the core goroutine (HasMatch).
+	matched *matchTable
+
 	// Core-goroutine-only state.
 	running   map[jobKey]*runInfo
 	draining  bool
@@ -341,6 +345,7 @@ func New(opts Options) *Scheduler {
 		events:            make(chan Event, 256),
 		advertiseNudge:    make(chan struct{}, 1),
 		running:           map[jobKey]*runInfo{},
+		matched:           newMatchTable(),
 		policyPending:     map[jobKey]bool{},
 	}
 	s.intervalNS.Store(int64(interval))
@@ -408,12 +413,18 @@ func (s *Scheduler) SetSysPolicy(p *policy.System) { s.sysPolicy.Store(p) }
 func (s *Scheduler) ShadowsRunning() int { return int(s.runningGauge.Load()) }
 
 // Submit enqueues an event for the loop. Safe to call from any goroutine.
-func (s *Scheduler) Submit(ev Event) {
+func (s *Scheduler) Submit(ev Event) { s.trySubmit(ev) }
+
+// trySubmit is Submit, reporting whether the event was queued. A full queue
+// drops it.
+func (s *Scheduler) trySubmit(ev Event) bool {
 	select {
 	case s.events <- ev:
+		return true
 	default:
 		s.log.Warn(logging.DestinationGeneral, "scheduler event queue full; dropping event",
 			"event", fmt.Sprintf("%T", ev))
+		return false
 	}
 }
 
@@ -464,7 +475,26 @@ func (s *Scheduler) Drain(grace time.Duration) {
 // OnMatch is the callback the NEGOTIATE handler hands each granted match.
 func (s *Scheduler) OnMatch(m negotiate.Match) {
 	s.stats.IncMatchesReceived()
-	s.Submit(evMatch{m})
+	reserved := m.Cluster >= 0 && m.Proc >= 0
+	if reserved {
+		s.matched.reserve(jobKey{m.Cluster, m.Proc})
+	}
+	if s.trySubmit(evMatch{m}) {
+		return
+	}
+	// Dropped: handleMatch will never settle the reservation or use the claim.
+	if reserved {
+		s.matched.settle(jobKey{m.Cluster, m.Proc}, false)
+	}
+	go releaseClaim(m.ClaimID)
+}
+
+// HasMatch reports whether the schedd holds a match for job c.p: one handed to
+// OnMatch and not yet handled, or a claim the core is running the job on. It
+// is the NEGOTIATE handler's view of the C++ schedd's match records
+// (FindMrecByJobID). Safe to call from any goroutine.
+func (s *Scheduler) HasMatch(c, p int) bool {
+	return s.matched.has(jobKey{c, p})
 }
 
 // Reschedule nudges the core to advertise immediately (the RESCHEDULE command).
@@ -715,32 +745,42 @@ func (s *Scheduler) handle(ctx context.Context, ev Event) {
 // handleMatch turns a negotiator match into a claim+run. Ignores matches for jobs
 // that are no longer idle (or already being run), releasing the surplus claim.
 func (s *Scheduler) handleMatch(ctx context.Context, m negotiate.Match) {
+	accepted := s.startMatch(ctx, m)
+	if m.Cluster >= 0 && m.Proc >= 0 {
+		// Settle the reservation OnMatch made, whatever became of the match.
+		s.matched.settle(jobKey{m.Cluster, m.Proc}, accepted)
+	}
+}
+
+// startMatch is handleMatch's body. It reports whether it started running the
+// job on the match.
+func (s *Scheduler) startMatch(ctx context.Context, m negotiate.Match) bool {
 	if s.draining {
 		s.log.Info(logging.DestinationGeneral, "draining; releasing new match",
 			"job", fmt.Sprintf("%d.%d", m.Cluster, m.Proc))
 		go releaseClaim(m.ClaimID)
-		return
+		return false
 	}
 	if s.q == nil || m.Cluster < 0 || m.Proc < 0 || m.ClaimID == "" {
 		s.log.Warn(logging.DestinationGeneral, "ignoring malformed match", "job", fmt.Sprintf("%d.%d", m.Cluster, m.Proc))
 		go releaseClaim(m.ClaimID)
-		return
+		return false
 	}
 	key := jobKey{m.Cluster, m.Proc}
 	if _, busy := s.running[key]; busy {
 		s.log.Debug(logging.DestinationGeneral, "match for already-claimed job; releasing surplus claim", "job", key.String())
 		go releaseClaim(m.ClaimID)
-		return
+		return false
 	}
 	if s.q.JobStatus(m.Cluster, m.Proc) != queue.StatusIdle {
 		s.log.Debug(logging.DestinationGeneral, "match for non-idle job; releasing claim", "job", key.String())
 		go releaseClaim(m.ClaimID)
-		return
+		return false
 	}
 	job, ok := s.q.Get(m.Cluster, m.Proc)
 	if !ok {
 		go releaseClaim(m.ClaimID)
-		return
+		return false
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -749,6 +789,7 @@ func (s *Scheduler) handleMatch(ctx context.Context, m negotiate.Match) {
 	s.runningGauge.Add(1)
 	s.log.Info(logging.DestinationGeneral, "claiming slot for job", "job", key.String(), "slot", m.SlotName)
 	go s.runJob(runCtx, m, job, detach)
+	return true
 }
 
 // consumePanicHook reports (once) whether the injected-panic test hook fires
@@ -989,6 +1030,7 @@ func (s *Scheduler) handleExited(e evExited) {
 	key := jobKey{e.c, e.p}
 	ri := s.running[key]
 	delete(s.running, key)
+	s.matched.release(key)
 	if ri != nil {
 		s.runningGauge.Add(-1)
 		ri.cancel()
@@ -1199,6 +1241,7 @@ func (s *Scheduler) handleFailed(e evFailed) {
 		s.runningGauge.Add(-1)
 		ri.cancel()
 		delete(s.running, key)
+		s.matched.release(key)
 		defer s.reapWaiters(ri)
 	}
 	defer s.maybeFinishDrain()
@@ -1472,6 +1515,7 @@ func (s *Scheduler) handleRecover(ctx context.Context, e evRecover) {
 			detach:    &atomic.Bool{},
 			reconnect: true,
 		}
+		s.matched.hold(key)
 		s.runningGauge.Add(1)
 		s.log.Info(logging.DestinationGeneral, "reconnecting to running job",
 			"job", key.String(), "slot", r.slotName)
@@ -1568,6 +1612,7 @@ func (s *Scheduler) handleReconnectFailed(e evReconnectFailed) {
 		s.runningGauge.Add(-1)
 		ri.cancel()
 		delete(s.running, key)
+		s.matched.release(key)
 		defer s.reapWaiters(ri)
 	}
 	defer s.maybeFinishDrain()

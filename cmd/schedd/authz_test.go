@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,6 +60,8 @@ type authzSchedd struct {
 	q         *queue.Queue
 	log       *logging.Logger
 	stats     *stats.Collector
+	matches   chan negotiate.Match // every match the NEGOTIATE handler forwards
+	matched   sync.Map             // queue.JobID -> true: jobs the schedd holds a match for
 	records   chan slog.Record
 	reconfigs atomic.Int32
 }
@@ -74,6 +77,7 @@ func startAuthzSchedd(t *testing.T, knobs map[string]string) *authzSchedd {
 		cfgFile: filepath.Join(t.TempDir(), "condor_config"),
 		keyDir:  t.TempDir(),
 		records: make(chan slog.Record, 64),
+		matches: make(chan negotiate.Match, 64),
 	}
 	if err := security.GeneratePoolSigningKey(filepath.Join(as.keyDir, "POOL")); err != nil {
 		t.Fatal(err)
@@ -118,7 +122,18 @@ func startAuthzSchedd(t *testing.T, knobs map[string]string) *authzSchedd {
 	t.Cleanup(func() { _ = as.q.Close() })
 	registerQueueCommands(srv, as.q, as.log, spoolDir)
 	as.stats = stats.New()
-	neg := negotiate.New(as.q, as.log, func(negotiate.Match) {})
+	// As the scheduler core does, count a job as matched from the moment its
+	// match is handed over.
+	neg := negotiate.New(as.q, as.log, func(m negotiate.Match) {
+		if m.Cluster >= 0 {
+			as.matched.Store(queue.JobID{Cluster: m.Cluster, Proc: m.Proc}, true)
+		}
+		as.matches <- m
+	})
+	neg.SetHasMatch(func(c, p int) bool {
+		_, ok := as.matched.Load(queue.JobID{Cluster: c, Proc: p})
+		return ok
+	})
 	neg.SetStats(as.stats)
 	neg.Register(srv)
 	scheduler := sched.New(sched.Options{})
